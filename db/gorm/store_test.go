@@ -256,6 +256,121 @@ func TestUserStore_AllMethods(t *testing.T) {
 	}
 }
 
+func TestUserStoreListPagination(t *testing.T) {
+	_, store := setupTestDB(t)
+	ctx := context.Background()
+	users := store.Users()
+
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	const seeded = 105
+	ids := make([]uuid.UUID, 0, seeded)
+	for i := range seeded {
+		u := &db.User{
+			ID:        uuid.New(),
+			Email:     fmt.Sprintf("page-%d@example.com", i),
+			CreatedAt: base.Add(time.Duration(i) * time.Minute),
+			UpdatedAt: base.Add(time.Duration(i) * time.Minute),
+		}
+		if err := users.Create(ctx, u); err != nil {
+			t.Fatalf("create user %d: %v", i, err)
+		}
+		ids = append(ids, u.ID)
+	}
+
+	checkLimit := func(limit, want int) {
+		t.Helper()
+		got, err := users.List(ctx, limit, 0)
+		if err != nil {
+			t.Fatalf("list limit=%d: %v", limit, err)
+		}
+		if len(got) != want {
+			t.Fatalf("limit=%d got %d rows, want %d", limit, len(got), want)
+		}
+	}
+	checkLimit(0, db.DefaultPaginationLimit)
+	checkLimit(-5, db.DefaultPaginationLimit)
+	checkLimit(1, 1)
+	checkLimit(db.MaxPaginationLimit, db.MaxPaginationLimit)
+	checkLimit(db.MaxPaginationLimit+1, db.MaxPaginationLimit)
+	checkLimit(1<<20, db.MaxPaginationLimit)
+
+	gotDefault, err := users.List(ctx, 0, 0)
+	if err != nil {
+		t.Fatalf("list default: %v", err)
+	}
+	if !gotDefault[0].CreatedAt.After(gotDefault[1].CreatedAt) {
+		t.Fatalf("expected descending created_at order")
+	}
+
+	negativeOffset, err := users.List(ctx, 10, -1)
+	if err != nil {
+		t.Fatalf("list negative offset: %v", err)
+	}
+	zeroOffset, err := users.List(ctx, 10, 0)
+	if err != nil {
+		t.Fatalf("list zero offset: %v", err)
+	}
+	if len(negativeOffset) != len(zeroOffset) {
+		t.Fatalf("negative offset got %d rows, want %d", len(negativeOffset), len(zeroOffset))
+	}
+	for i := range zeroOffset {
+		if negativeOffset[i].ID != zeroOffset[i].ID {
+			t.Fatalf("negative offset row %d = %s, want %s", i, negativeOffset[i].ID, zeroOffset[i].ID)
+		}
+	}
+
+	pastEnd, err := users.List(ctx, 10, seeded+50)
+	if err != nil {
+		t.Fatalf("list past end: %v", err)
+	}
+	if pastEnd == nil || len(pastEnd) != 0 {
+		t.Fatalf("want empty non-nil page past end, got %v", pastEnd)
+	}
+
+	var union []uuid.UUID
+	for offset := 0; offset < seeded; offset += 40 {
+		page, err := users.List(ctx, 40, offset)
+		if err != nil {
+			t.Fatalf("list page offset %d: %v", offset, err)
+		}
+		for _, u := range page {
+			union = append(union, u.ID)
+		}
+	}
+	if len(union) != seeded {
+		t.Fatalf("page union got %d rows, want %d", len(union), seeded)
+	}
+	for i := range union {
+		if want := ids[seeded-1-i]; union[i] != want {
+			t.Fatalf("page union row %d = %s, want %s", i, union[i], want)
+		}
+	}
+
+	// Same-instant rows tie-break by id descending.
+	tieTime := base.Add(1000 * time.Minute)
+	low := uuid.MustParse("00000000-0000-0000-0000-000000000001")
+	high := uuid.MustParse("00000000-0000-0000-0000-000000000002")
+	for _, id := range []uuid.UUID{low, high} {
+		u := &db.User{ID: id, Email: id.String() + "@example.com", CreatedAt: tieTime, UpdatedAt: tieTime}
+		if err := users.Create(ctx, u); err != nil {
+			t.Fatalf("create tie user %s: %v", id, err)
+		}
+	}
+	tied, err := users.List(ctx, 2, 0)
+	if err != nil {
+		t.Fatalf("list tie-break: %v", err)
+	}
+	if len(tied) != 2 || tied[0].ID != high || tied[1].ID != low {
+		t.Fatalf("want id-descending tie-break, got %v", tied)
+	}
+
+	_, emptyStore := setupTestDB(t)
+	empty, err := emptyStore.Users().List(ctx, 10, 0)
+	if err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("empty store list = %v, %v; want empty non-nil", empty, err)
+	}
+}
+
 func TestUserStore_Update_ZeroValuesAndErrors(t *testing.T) {
 	_, store := setupTestDB(t)
 	ctx := context.Background()
@@ -1974,6 +2089,212 @@ func TestUserStore_DeleteReleasesEveryClaim(t *testing.T) {
 	}
 }
 
+// seedUserChildren inserts one row in every user-owned child table.
+func seedUserChildren(t *testing.T, database *gormdriver.DB, userID uuid.UUID) {
+	t.Helper()
+	now := time.Now().UTC()
+	uid := userID.String()
+	rows := []any{
+		&Session{
+			ID: uuid.New(), UserID: userID,
+			IDHash: "hash-" + uid, UserAgent: "ua",
+			LastActiveAt: now, AbsoluteExpiresAt: now.Add(time.Hour),
+			CreatedAt: now,
+		},
+		&VerificationToken{
+			TokenHash: []byte("vtok-" + uid), UserID: userID,
+			ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+		},
+		&PasswordResetToken{
+			TokenHash: []byte("rtok-" + uid), UserID: userID,
+			ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+		},
+		&OAuthAccount{
+			ID: uuid.New(), UserID: userID,
+			ProviderID: "google", ProviderUserID: "p-" + uid,
+			CreatedAt: now, UpdatedAt: now,
+		},
+		&TOTPSecret{
+			ID: uuid.New(), UserID: userID,
+			EncryptedSecret: []byte("secret"), CreatedAt: now,
+			UpdatedAt: now,
+		},
+		&TOTPUsedCode{
+			ID: uuid.New(), UserID: userID,
+			CodeHash: []byte("code-" + uid), UsedAt: now,
+		},
+		&TwoFactorToken{
+			ID: uuid.New(), UserID: userID,
+			TokenHash: []byte("2fa-" + uid),
+			ExpiresAt: now.Add(time.Hour),
+		},
+		&MagicLinkToken{
+			ID: uuid.New(), UserID: userID,
+			TokenHash: []byte("ml-" + uid),
+			ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+		},
+		&WebAuthnCredential{
+			ID: uuid.New(), UserID: userID,
+			CredentialID: []byte("cred-" + uid),
+			PublicKey:    []byte("pk"), Transports: "usb",
+			CreatedAt: now, UpdatedAt: now,
+		},
+		&WebAuthnChallenge{
+			ID: uuid.New(), UserID: &userID,
+			Challenge: "chal-" + uid, Ceremony: "create",
+			SessionData: []byte("sd"),
+			ExpiresAt:   now.Add(time.Hour), CreatedAt: now,
+		},
+		&AuditLog{
+			ID: uuid.New(), UserID: userID,
+			EventType: "audit.user_deleted", Metadata: "{}",
+			CreatedAt: now,
+		},
+	}
+	for _, row := range rows {
+		if err := database.Create(row).Error; err != nil {
+			t.Fatalf("seed child %T: %v", row, err)
+		}
+	}
+}
+
+func countUserRows(
+	t *testing.T,
+	database *gormdriver.DB,
+	dest any,
+	column string,
+	userID uuid.UUID,
+) int64 {
+	t.Helper()
+	var n int64
+	err := database.Model(dest).
+		Where(column+" = ?", userID).
+		Count(&n).Error
+	if err != nil {
+		t.Fatalf("count %T: %v", dest, err)
+	}
+	return n
+}
+
+func TestUserStore_DeleteSweepsEveryChild(t *testing.T) {
+	database, store := setupTestDB(t)
+	ctx := context.Background()
+	users := seedClaimUsers(
+		t, store, "gone@example.com", "kept@example.com",
+	)
+	gone, kept := users[0], users[1]
+	seedUserChildren(t, database, gone.ID)
+	seedUserChildren(t, database, kept.ID)
+	if err := store.ClaimedEmails().Claim(
+		ctx, "gone@example.com", gone.ID, true,
+	); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+
+	if err := store.Users().Delete(ctx, gone.ID); err != nil {
+		t.Fatalf("delete user: %v", err)
+	}
+
+	children := []struct {
+		name   string
+		dest   any
+		column string
+	}{
+		{"sessions", &Session{}, "user_id"},
+		{"verification_tokens", &VerificationToken{}, "user_id"},
+		{"password_reset_tokens", &PasswordResetToken{}, "user_id"},
+		{"oauth_accounts", &OAuthAccount{}, "user_id"},
+		{"totp_secrets", &TOTPSecret{}, "user_id"},
+		{"totp_used_codes", &TOTPUsedCode{}, "user_id"},
+		{"two_factor_tokens", &TwoFactorToken{}, "user_id"},
+		{"magic_link_tokens", &MagicLinkToken{}, "user_id"},
+		{"webauthn_credentials", &WebAuthnCredential{}, "user_id"},
+		{"webauthn_challenges", &WebAuthnChallenge{}, "user_id"},
+		{"audit_logs", &AuditLog{}, "user_id"},
+	}
+	for _, c := range children {
+		// Audit rows survive deletion on every adapter.
+		wantGone := int64(1)
+		if c.name != "audit_logs" {
+			wantGone = 0
+		}
+		if n := countUserRows(
+			t, database, c.dest, c.column, gone.ID,
+		); n != wantGone {
+			t.Errorf("%s for deleted user = %d, want %d",
+				c.name, n, wantGone)
+		}
+		if n := countUserRows(
+			t, database, c.dest, c.column, kept.ID,
+		); n != 1 {
+			t.Errorf("%s for surviving user = %d, want 1",
+				c.name, n)
+		}
+	}
+	if _, err := store.Users().GetByID(ctx, gone.ID); !errors.Is(err, autherr.ErrNotFound) {
+		t.Errorf("deleted user lookup err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestUserStore_DeleteCancelledContextDeletesNothing(t *testing.T) {
+	database, store := setupTestDB(t)
+	ctx := context.Background()
+	user := seedClaimUsers(t, store, "held@example.com")[0]
+	seedUserChildren(t, database, user.ID)
+	if err := store.ClaimedEmails().Claim(
+		ctx, "held@example.com", user.ID, true,
+	); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := store.Users().Delete(cancelled, user.ID); err == nil {
+		t.Fatal("delete with cancelled context succeeded")
+	}
+	if _, err := store.Users().GetByID(ctx, user.ID); err != nil {
+		t.Errorf("user lost after cancelled delete: %v", err)
+	}
+	if n := countUserRows(
+		t, database, &Session{}, "user_id", user.ID,
+	); n != 1 {
+		t.Errorf("sessions after cancelled delete = %d, want 1", n)
+	}
+	if _, err := store.ClaimedEmails().Get(
+		ctx, "held@example.com",
+	); err != nil {
+		t.Errorf("claim lost after cancelled delete: %v", err)
+	}
+}
+
+// Delete joins an outer transaction as a savepoint: rolling the outer
+// transaction back must restore the user and every swept child.
+func TestUserStore_DeleteJoinsOuterTransactionRollback(t *testing.T) {
+	database, store := setupTestDB(t)
+	ctx := context.Background()
+	user := seedClaimUsers(t, store, "outer@example.com")[0]
+	seedUserChildren(t, database, user.ID)
+	boom := errors.New("boom")
+
+	err := store.Transaction(ctx, func(tx db.Store) error {
+		if err := tx.Users().Delete(ctx, user.ID); err != nil {
+			return err
+		}
+		return boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("outer transaction err = %v, want boom", err)
+	}
+	if _, err := store.Users().GetByID(ctx, user.ID); err != nil {
+		t.Errorf("user lost after outer rollback: %v", err)
+	}
+	if n := countUserRows(
+		t, database, &TOTPSecret{}, "user_id", user.ID,
+	); n != 1 {
+		t.Errorf("totp_secrets after outer rollback = %d, want 1", n)
+	}
+}
+
 // lockingUserStore records whether the owner row was read with the row lock.
 type lockingUserStore struct {
 	inner  db.UserStore
@@ -2399,6 +2720,129 @@ func TestTokenStores_DeleteExpired(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestAuditLogStoreCreateAndList(t *testing.T) {
+	_, store := setupTestDB(t)
+	ctx := context.Background()
+	u1, u2 := uuid.New(), uuid.New()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	presetID := uuid.New()
+
+	entries := []*db.AuditLog{
+		{ID: presetID, UserID: u1, EventType: "login_success", IPAddress: "127.0.0.1", UserAgent: "agent-a", Metadata: `{"k":1}`, CreatedAt: base},
+		{UserID: u1, EventType: "email_updated", IPAddress: "", UserAgent: "", Metadata: "", CreatedAt: base.Add(time.Minute)},
+		{UserID: u2, EventType: "login_success", IPAddress: "10.0.0.1", UserAgent: "agent-b", Metadata: "other", CreatedAt: base.Add(2 * time.Minute)},
+	}
+	for _, e := range entries {
+		if err := store.AuditLogs().Create(ctx, e); err != nil {
+			t.Fatalf("create audit log: %v", err)
+		}
+	}
+	if entries[0].ID != presetID || entries[0].CreatedAt != base {
+		t.Fatalf("preset id/created_at changed: %+v", entries[0])
+	}
+	if entries[1].ID == uuid.Nil {
+		t.Fatal("zero id not auto-filled on caller entry")
+	}
+	autoFilled := &db.AuditLog{UserID: u2, EventType: "password_changed"}
+	if err := store.AuditLogs().Create(ctx, autoFilled); err != nil {
+		t.Fatalf("create auto-fill entry: %v", err)
+	}
+	if autoFilled.ID == uuid.Nil || autoFilled.CreatedAt.IsZero() {
+		t.Fatalf("caller entry not auto-filled: %+v", autoFilled)
+	}
+
+	uTie := uuid.New()
+	tieLow := uuid.MustParse("00000000-0000-0000-0000-000000000001")
+	tieHigh := uuid.MustParse("00000000-0000-0000-0000-000000000002")
+	tieTime := base.Add(3 * time.Minute)
+	for _, id := range []uuid.UUID{tieLow, tieHigh} {
+		e := &db.AuditLog{ID: id, UserID: uTie, EventType: "login_success", IPAddress: "192.0.2.1", UserAgent: "agent-tie", Metadata: "tie", CreatedAt: tieTime}
+		if err := store.AuditLogs().Create(ctx, e); err != nil {
+			t.Fatalf("create tie-break entry: %v", err)
+		}
+	}
+
+	byUser, err := store.AuditLogs().List(ctx, db.AuditLogFilter{UserID: u1})
+	if err != nil {
+		t.Fatalf("list by user: %v", err)
+	}
+	if len(byUser) != 2 || byUser[0].EventType != "email_updated" || byUser[1].ID != presetID {
+		t.Fatalf("list by user = %+v", byUser)
+	}
+	if byUser[1].UserID != u1 || byUser[1].EventType != "login_success" || !byUser[1].CreatedAt.Equal(base) || byUser[1].IPAddress != "127.0.0.1" || byUser[1].UserAgent != "agent-a" || byUser[1].Metadata != `{"k":1}` {
+		t.Fatalf("round-trip mismatch: %+v", byUser[1])
+	}
+	if byUser[0].ID != entries[1].ID || byUser[0].UserID != u1 || byUser[0].EventType != "email_updated" || !byUser[0].CreatedAt.Equal(base.Add(time.Minute)) || byUser[0].IPAddress != "" || byUser[0].UserAgent != "" || byUser[0].Metadata != "" {
+		t.Fatalf("empty fields did not round-trip: %+v", byUser[0])
+	}
+
+	byU2, err := store.AuditLogs().List(ctx, db.AuditLogFilter{UserID: u2})
+	if err != nil {
+		t.Fatalf("list by second user: %v", err)
+	}
+	if len(byU2) != 2 {
+		t.Fatalf("list by second user = %+v; want 2 rows", byU2)
+	}
+	// Newest first: the auto-filled entry (now), then entries[2] (base+2m).
+	if byU2[0].ID != autoFilled.ID || byU2[0].UserID != u2 || byU2[0].EventType != "password_changed" || !byU2[0].CreatedAt.Equal(autoFilled.CreatedAt) || byU2[0].IPAddress != "" || byU2[0].UserAgent != "" || byU2[0].Metadata != "" {
+		t.Fatalf("auto-filled row round-trip mismatch: %+v", byU2[0])
+	}
+	if byU2[1].ID != entries[2].ID || byU2[1].UserID != u2 || byU2[1].EventType != "login_success" || !byU2[1].CreatedAt.Equal(base.Add(2*time.Minute)) || byU2[1].IPAddress != "10.0.0.1" || byU2[1].UserAgent != "agent-b" || byU2[1].Metadata != "other" {
+		t.Fatalf("second user row round-trip mismatch: %+v", byU2[1])
+	}
+
+	tied, err := store.AuditLogs().List(ctx, db.AuditLogFilter{UserID: uTie})
+	if err != nil {
+		t.Fatalf("list tie-break user: %v", err)
+	}
+	if len(tied) != 2 || tied[0].ID != tieHigh || tied[1].ID != tieLow {
+		t.Fatalf("equal-timestamp list = %+v; want id-descending tie-break", tied)
+	}
+	for _, row := range tied {
+		if row.UserID != uTie || row.EventType != "login_success" || !row.CreatedAt.Equal(tieTime) || row.IPAddress != "192.0.2.1" || row.UserAgent != "agent-tie" || row.Metadata != "tie" {
+			t.Fatalf("tie-break row round-trip mismatch: %+v", row)
+		}
+	}
+
+	combined, err := store.AuditLogs().List(ctx, db.AuditLogFilter{UserID: u1, EventType: "login_success"})
+	if err != nil || len(combined) != 1 || combined[0].ID != presetID {
+		t.Fatalf("combined filter = %+v, %v", combined, err)
+	}
+	window, err := store.AuditLogs().List(ctx, db.AuditLogFilter{UserID: u1, Limit: 1, Offset: 1})
+	if err != nil || len(window) != 1 || window[0].ID != presetID {
+		t.Fatalf("offset window = %+v, %v", window, err)
+	}
+	pastEnd, err := store.AuditLogs().List(ctx, db.AuditLogFilter{UserID: u1, Offset: 100})
+	if err != nil || pastEnd == nil || len(pastEnd) != 0 {
+		t.Fatalf("offset past end = %v, %v", pastEnd, err)
+	}
+
+	if rows, err := store.AuditLogs().List(ctx, db.AuditLogFilter{EventType: "login_success"}); err == nil || rows != nil {
+		t.Fatalf("nil-user list = %v, %v; want error and no rows", rows, err)
+	} else {
+		var ae *autherr.Error
+		if !errors.As(err, &ae) || ae.Code() != autherr.CodeValidationError {
+			t.Fatalf("nil-user list want validation error, got %v", err)
+		}
+	}
+	if err := store.AuditLogs().Create(ctx, nil); err == nil {
+		t.Fatal("nil entry create want error")
+	} else {
+		var ae *autherr.Error
+		if !errors.As(err, &ae) || ae.Code() != autherr.CodeValidationError {
+			t.Fatalf("nil entry create want validation error, got %v", err)
+		}
+	}
+	dup := &db.AuditLog{ID: presetID, UserID: u1, EventType: "login_success"}
+	if err := store.AuditLogs().Create(ctx, dup); err == nil {
+		t.Fatal("duplicate id create want error")
+	}
+	afterDup, err := store.AuditLogs().List(ctx, db.AuditLogFilter{UserID: u1})
+	if err != nil || len(afterDup) != 2 {
+		t.Fatalf("after duplicate = %d rows, %v; want 2", len(afterDup), err)
+	}
 }
 
 func TestMagicLinkTokenStore_ConsumeByHashClaimsAndReadsInOneTransaction(t *testing.T) {

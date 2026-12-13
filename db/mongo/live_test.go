@@ -1233,3 +1233,340 @@ func TestTOTPGetSecretByUserIDExclusive_CrossInstanceFencing(t *testing.T) {
 		t.Fatalf("final backup codes = %v; want [code-two]", remaining)
 	}
 }
+
+func TestUserStoreListPagination(t *testing.T) {
+	uri := requireMongoURI(t)
+	client, err := mongo.Connect(options.Client().ApplyURI(uri))
+	if err != nil {
+		t.Fatalf("mongo.Connect failed: %v", err)
+	}
+	database := client.Database(fmt.Sprintf("goauth_test_user_list_%s", strings.ReplaceAll(uuid.New().String(), "-", "")))
+	t.Cleanup(func() {
+		_ = database.Drop(context.Background())
+		_ = client.Disconnect(context.Background())
+	})
+	ctx := context.Background()
+	store, err := New(client, database, false)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	users := store.Users()
+
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	const seeded = 105
+	ids := make([]uuid.UUID, 0, seeded)
+	for i := range seeded {
+		u := &db.User{
+			ID:        uuid.New(),
+			Email:     fmt.Sprintf("page-%d@example.com", i),
+			CreatedAt: base.Add(time.Duration(i) * time.Minute),
+			UpdatedAt: base.Add(time.Duration(i) * time.Minute),
+		}
+		if err := users.Create(ctx, u); err != nil {
+			t.Fatalf("create user %d: %v", i, err)
+		}
+		ids = append(ids, u.ID)
+	}
+
+	checkLimit := func(limit, want int) {
+		t.Helper()
+		got, err := users.List(ctx, limit, 0)
+		if err != nil {
+			t.Fatalf("list limit=%d: %v", limit, err)
+		}
+		if len(got) != want {
+			t.Fatalf("limit=%d got %d rows, want %d", limit, len(got), want)
+		}
+	}
+	checkLimit(0, db.DefaultPaginationLimit)
+	checkLimit(-5, db.DefaultPaginationLimit)
+	checkLimit(1, 1)
+	checkLimit(db.MaxPaginationLimit, db.MaxPaginationLimit)
+	checkLimit(db.MaxPaginationLimit+1, db.MaxPaginationLimit)
+	checkLimit(1<<20, db.MaxPaginationLimit)
+
+	gotDefault, err := users.List(ctx, 0, 0)
+	if err != nil {
+		t.Fatalf("list default: %v", err)
+	}
+	if !gotDefault[0].CreatedAt.After(gotDefault[1].CreatedAt) {
+		t.Fatalf("expected descending created_at order")
+	}
+
+	negativeOffset, err := users.List(ctx, 10, -1)
+	if err != nil {
+		t.Fatalf("list negative offset: %v", err)
+	}
+	zeroOffset, err := users.List(ctx, 10, 0)
+	if err != nil {
+		t.Fatalf("list zero offset: %v", err)
+	}
+	if len(negativeOffset) != len(zeroOffset) {
+		t.Fatalf("negative offset got %d rows, want %d", len(negativeOffset), len(zeroOffset))
+	}
+	for i := range zeroOffset {
+		if negativeOffset[i].ID != zeroOffset[i].ID {
+			t.Fatalf("negative offset row %d = %s, want %s", i, negativeOffset[i].ID, zeroOffset[i].ID)
+		}
+	}
+
+	pastEnd, err := users.List(ctx, 10, seeded+50)
+	if err != nil {
+		t.Fatalf("list past end: %v", err)
+	}
+	if pastEnd == nil || len(pastEnd) != 0 {
+		t.Fatalf("want empty non-nil page past end, got %v", pastEnd)
+	}
+
+	var union []uuid.UUID
+	for offset := 0; offset < seeded; offset += 40 {
+		page, err := users.List(ctx, 40, offset)
+		if err != nil {
+			t.Fatalf("list page offset %d: %v", offset, err)
+		}
+		for _, u := range page {
+			union = append(union, u.ID)
+		}
+	}
+	if len(union) != seeded {
+		t.Fatalf("page union got %d rows, want %d", len(union), seeded)
+	}
+	for i := range union {
+		if want := ids[seeded-1-i]; union[i] != want {
+			t.Fatalf("page union row %d = %s, want %s", i, union[i], want)
+		}
+	}
+
+	// Same-instant rows tie-break by id descending.
+	tieTime := base.Add(1000 * time.Minute)
+	low := uuid.MustParse("00000000-0000-0000-0000-000000000001")
+	high := uuid.MustParse("00000000-0000-0000-0000-000000000002")
+	for _, id := range []uuid.UUID{low, high} {
+		u := &db.User{ID: id, Email: id.String() + "@example.com", CreatedAt: tieTime, UpdatedAt: tieTime}
+		if err := users.Create(ctx, u); err != nil {
+			t.Fatalf("create tie user %s: %v", id, err)
+		}
+	}
+	tied, err := users.List(ctx, 2, 0)
+	if err != nil {
+		t.Fatalf("list tie-break: %v", err)
+	}
+	if len(tied) != 2 || tied[0].ID != high || tied[1].ID != low {
+		t.Fatalf("want id-descending tie-break, got %v", tied)
+	}
+
+	emptyDB := client.Database(fmt.Sprintf("goauth_test_user_list_empty_%s", strings.ReplaceAll(uuid.New().String(), "-", "")))
+	t.Cleanup(func() { _ = emptyDB.Drop(context.Background()) })
+	emptyStore, err := New(client, emptyDB, false)
+	if err != nil {
+		t.Fatalf("New empty store failed: %v", err)
+	}
+	empty, err := emptyStore.Users().List(ctx, 10, 0)
+	if err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("empty store list = %v, %v; want empty non-nil", empty, err)
+	}
+}
+
+func TestAuditLogStoreCreateAndList(t *testing.T) {
+	uri := requireMongoURI(t)
+	client, err := mongo.Connect(options.Client().ApplyURI(uri))
+	if err != nil {
+		t.Fatalf("mongo.Connect failed: %v", err)
+	}
+	database := client.Database(fmt.Sprintf("goauth_test_audit_log_%s", strings.ReplaceAll(uuid.New().String(), "-", "")))
+	t.Cleanup(func() {
+		_ = database.Drop(context.Background())
+		_ = client.Disconnect(context.Background())
+	})
+	ctx := context.Background()
+	store, err := New(client, database, false)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	u1, u2 := uuid.New(), uuid.New()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	presetID := uuid.New()
+	entries := []*db.AuditLog{
+		{ID: presetID, UserID: u1, EventType: "login_success", IPAddress: "127.0.0.1", UserAgent: "agent-a", Metadata: `{"k":1}`, CreatedAt: base},
+		{UserID: u1, EventType: "email_updated", IPAddress: "", UserAgent: "", Metadata: "", CreatedAt: base.Add(time.Minute)},
+		{UserID: u2, EventType: "login_success", IPAddress: "10.0.0.1", UserAgent: "agent-b", Metadata: "other", CreatedAt: base.Add(2 * time.Minute)},
+	}
+	for _, e := range entries {
+		if err := store.AuditLogs().Create(ctx, e); err != nil {
+			t.Fatalf("create audit log: %v", err)
+		}
+	}
+	if entries[0].ID != presetID || entries[0].CreatedAt != base {
+		t.Fatalf("preset id/created_at changed: %+v", entries[0])
+	}
+	if entries[1].ID == uuid.Nil {
+		t.Fatal("zero id not auto-filled on caller entry")
+	}
+	autoFilled := &db.AuditLog{UserID: u2, EventType: "password_changed"}
+	if err := store.AuditLogs().Create(ctx, autoFilled); err != nil {
+		t.Fatalf("create auto-fill entry: %v", err)
+	}
+	if autoFilled.ID == uuid.Nil || autoFilled.CreatedAt.IsZero() {
+		t.Fatalf("caller entry not auto-filled: %+v", autoFilled)
+	}
+
+	uTie := uuid.New()
+	tieLow := uuid.MustParse("00000000-0000-0000-0000-000000000001")
+	tieHigh := uuid.MustParse("00000000-0000-0000-0000-000000000002")
+	tieTime := base.Add(3 * time.Minute)
+	for _, id := range []uuid.UUID{tieLow, tieHigh} {
+		e := &db.AuditLog{ID: id, UserID: uTie, EventType: "login_success", IPAddress: "192.0.2.1", UserAgent: "agent-tie", Metadata: "tie", CreatedAt: tieTime}
+		if err := store.AuditLogs().Create(ctx, e); err != nil {
+			t.Fatalf("create tie-break entry: %v", err)
+		}
+	}
+
+	byUser, err := store.AuditLogs().List(ctx, db.AuditLogFilter{UserID: u1})
+	if err != nil {
+		t.Fatalf("list by user: %v", err)
+	}
+	if len(byUser) != 2 || byUser[0].EventType != "email_updated" || byUser[1].ID != presetID {
+		t.Fatalf("list by user = %+v", byUser)
+	}
+	if byUser[1].UserID != u1 || byUser[1].EventType != "login_success" || !byUser[1].CreatedAt.Equal(base) || byUser[1].IPAddress != "127.0.0.1" || byUser[1].UserAgent != "agent-a" || byUser[1].Metadata != `{"k":1}` {
+		t.Fatalf("round-trip mismatch: %+v", byUser[1])
+	}
+	if byUser[0].ID != entries[1].ID || byUser[0].UserID != u1 || byUser[0].EventType != "email_updated" || !byUser[0].CreatedAt.Equal(base.Add(time.Minute)) || byUser[0].IPAddress != "" || byUser[0].UserAgent != "" || byUser[0].Metadata != "" {
+		t.Fatalf("empty fields did not round-trip: %+v", byUser[0])
+	}
+
+	byU2, err := store.AuditLogs().List(ctx, db.AuditLogFilter{UserID: u2})
+	if err != nil {
+		t.Fatalf("list by second user: %v", err)
+	}
+	if len(byU2) != 2 {
+		t.Fatalf("list by second user = %+v; want 2 rows", byU2)
+	}
+	// Newest first: the auto-filled entry (now), then entries[2] (base+2m).
+	// BSON stores millisecond precision, so compare the auto-filled instant
+	// truncated to milliseconds.
+	if byU2[0].ID != autoFilled.ID || byU2[0].UserID != u2 || byU2[0].EventType != "password_changed" || !byU2[0].CreatedAt.Equal(autoFilled.CreatedAt.Truncate(time.Millisecond)) || byU2[0].IPAddress != "" || byU2[0].UserAgent != "" || byU2[0].Metadata != "" {
+		t.Fatalf("auto-filled row round-trip mismatch: %+v", byU2[0])
+	}
+	if byU2[1].ID != entries[2].ID || byU2[1].UserID != u2 || byU2[1].EventType != "login_success" || !byU2[1].CreatedAt.Equal(base.Add(2*time.Minute)) || byU2[1].IPAddress != "10.0.0.1" || byU2[1].UserAgent != "agent-b" || byU2[1].Metadata != "other" {
+		t.Fatalf("second user row round-trip mismatch: %+v", byU2[1])
+	}
+
+	tied, err := store.AuditLogs().List(ctx, db.AuditLogFilter{UserID: uTie})
+	if err != nil {
+		t.Fatalf("list tie-break user: %v", err)
+	}
+	if len(tied) != 2 || tied[0].ID != tieHigh || tied[1].ID != tieLow {
+		t.Fatalf("equal-timestamp list = %+v; want id-descending tie-break", tied)
+	}
+	for _, row := range tied {
+		if row.UserID != uTie || row.EventType != "login_success" || !row.CreatedAt.Equal(tieTime) || row.IPAddress != "192.0.2.1" || row.UserAgent != "agent-tie" || row.Metadata != "tie" {
+			t.Fatalf("tie-break row round-trip mismatch: %+v", row)
+		}
+	}
+
+	combined, err := store.AuditLogs().List(ctx, db.AuditLogFilter{UserID: u1, EventType: "login_success"})
+	if err != nil || len(combined) != 1 || combined[0].ID != presetID {
+		t.Fatalf("combined filter = %+v, %v", combined, err)
+	}
+	window, err := store.AuditLogs().List(ctx, db.AuditLogFilter{UserID: u1, Limit: 1, Offset: 1})
+	if err != nil || len(window) != 1 || window[0].ID != presetID {
+		t.Fatalf("offset window = %+v, %v", window, err)
+	}
+	pastEnd, err := store.AuditLogs().List(ctx, db.AuditLogFilter{UserID: u1, Offset: 100})
+	if err != nil || pastEnd == nil || len(pastEnd) != 0 {
+		t.Fatalf("offset past end = %v, %v", pastEnd, err)
+	}
+
+	if rows, err := store.AuditLogs().List(ctx, db.AuditLogFilter{EventType: "login_success"}); err == nil || rows != nil {
+		t.Fatalf("nil-user list = %v, %v; want error and no rows", rows, err)
+	} else {
+		var ae *autherr.Error
+		if !errors.As(err, &ae) || ae.Code() != autherr.CodeValidationError {
+			t.Fatalf("nil-user list want validation error, got %v", err)
+		}
+	}
+	if err := store.AuditLogs().Create(ctx, nil); err == nil {
+		t.Fatal("nil entry create want error")
+	} else {
+		var ae *autherr.Error
+		if !errors.As(err, &ae) || ae.Code() != autherr.CodeValidationError {
+			t.Fatalf("nil entry create want validation error, got %v", err)
+		}
+	}
+	dup := &db.AuditLog{ID: presetID, UserID: u1, EventType: "login_success"}
+	if err := store.AuditLogs().Create(ctx, dup); err == nil {
+		t.Fatal("duplicate id create want error")
+	}
+	afterDup, err := store.AuditLogs().List(ctx, db.AuditLogFilter{UserID: u1})
+	if err != nil || len(afterDup) != 2 {
+		t.Fatalf("after duplicate = %d rows, %v; want 2", len(afterDup), err)
+	}
+}
+
+func TestEnsureIndexes_AuditLogIndexes(t *testing.T) {
+	uri := requireMongoURI(t)
+	client, err := mongo.Connect(options.Client().ApplyURI(uri))
+	if err != nil {
+		t.Fatalf("mongo.Connect failed: %v", err)
+	}
+	database := client.Database(fmt.Sprintf("goauth_test_audit_idx_%s", strings.ReplaceAll(uuid.New().String(), "-", "")))
+	t.Cleanup(func() {
+		_ = database.Drop(context.Background())
+		_ = client.Disconnect(context.Background())
+	})
+	ctx := context.Background()
+	if err := EnsureIndexes(ctx, database); err != nil {
+		t.Fatalf("EnsureIndexes failed: %v", err)
+	}
+	cursor, err := database.Collection("audit_logs").Indexes().List(ctx)
+	if err != nil {
+		t.Fatalf("list audit indexes: %v", err)
+	}
+	defer func() { _ = cursor.Close(ctx) }()
+	found := map[string]bson.D{}
+	for cursor.Next(ctx) {
+		var idx struct {
+			Name string `bson:"name"`
+			Key  bson.D `bson:"key"`
+		}
+		if err := cursor.Decode(&idx); err != nil {
+			t.Fatalf("decode index: %v", err)
+		}
+		found[idx.Name] = idx.Key
+	}
+	if err := cursor.Err(); err != nil {
+		t.Fatalf("index cursor: %v", err)
+	}
+	// Index directions arrive from the server as a numeric BSON type that
+	// varies by driver version; compare by value, not dynamic type.
+	directionIs := func(v any, want int) bool {
+		switch n := v.(type) {
+		case int:
+			return n == want
+		case int32:
+			return n == int32(want)
+		case int64:
+			return n == int64(want)
+		case float64:
+			return n == float64(want)
+		default:
+			return false
+		}
+	}
+	comp, ok := found["idx_audit_logs_user_created"]
+	if !ok {
+		t.Fatalf("missing idx_audit_logs_user_created; have %v", found)
+	}
+	if len(comp) != 2 || comp[0].Key != "user_id" || !directionIs(comp[0].Value, 1) || comp[1].Key != "created_at" || !directionIs(comp[1].Value, -1) {
+		t.Fatalf("composite index keys = %v; want user_id: 1, created_at: -1", comp)
+	}
+	eventIdx, ok := found["idx_audit_logs_event_type"]
+	if !ok {
+		t.Fatalf("missing idx_audit_logs_event_type; have %v", found)
+	}
+	if len(eventIdx) != 1 || eventIdx[0].Key != "event_type" || !directionIs(eventIdx[0].Value, 1) {
+		t.Fatalf("event index keys = %v; want event_type: 1", eventIdx)
+	}
+}

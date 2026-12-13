@@ -1746,7 +1746,7 @@ func (s *auditLogStore) collection() *mongo.Collection {
 
 func (s *auditLogStore) Create(ctx context.Context, entry *db.AuditLog) error {
 	if entry == nil {
-		return nil
+		return autherr.New(autherr.CodeValidationError, "audit log entry is required", nil)
 	}
 	doc := auditLogFromDomain(entry)
 	if entry.ID == uuid.Nil {
@@ -1761,16 +1761,16 @@ func (s *auditLogStore) Create(ctx context.Context, entry *db.AuditLog) error {
 }
 
 func (s *auditLogStore) List(ctx context.Context, filter db.AuditLogFilter) ([]*db.AuditLog, error) {
+	if filter.UserID == uuid.Nil {
+		return nil, autherr.New(autherr.CodeValidationError, "user_id is required", nil)
+	}
 	limit := db.ClampPaginationLimit(filter.Limit)
 	offset := filter.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	q := bson.D{}
-	if filter.UserID != uuid.Nil {
-		q = append(q, bson.E{Key: "user_id", Value: filter.UserID.String()})
-	}
+	q := bson.D{{Key: "user_id", Value: filter.UserID.String()}}
 	if filter.EventType != "" {
 		q = append(q, bson.E{Key: "event_type", Value: filter.EventType})
 	}

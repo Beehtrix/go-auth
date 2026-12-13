@@ -534,6 +534,9 @@ func (u *userStore) Delete(ctx context.Context, id uuid.UUID) error {
 	maps.DeleteFunc(u.s.data.twoFactorTokens, func(_ uuid.UUID, tok *db.TwoFactorToken) bool {
 		return tok.UserID == id
 	})
+	maps.DeleteFunc(u.s.data.magicLinkTokens, func(_ string, tok *db.MagicLinkToken) bool {
+		return tok.UserID == id
+	})
 	maps.DeleteFunc(u.s.data.webauthnCredentials, func(_ uuid.UUID, cred *db.WebAuthnCredential) bool {
 		return cred.UserID == id
 	})
@@ -1840,8 +1843,16 @@ func (a *auditLogStore) Create(ctx context.Context, entry *db.AuditLog) error {
 	a.s.mu.Lock()
 	defer a.s.mu.Unlock()
 
+	if entry == nil {
+		return autherr.New(autherr.CodeValidationError, "audit log entry is required", nil)
+	}
 	if entry.ID == uuid.Nil {
 		entry.ID = uuid.New()
+	}
+	for _, existing := range a.s.data.auditLogs {
+		if existing.ID == entry.ID {
+			return autherr.ErrDuplicateKey
+		}
 	}
 	if entry.CreatedAt.IsZero() {
 		entry.CreatedAt = time.Now().UTC()
@@ -1854,6 +1865,9 @@ func (a *auditLogStore) List(ctx context.Context, filter db.AuditLogFilter) ([]*
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
+	if filter.UserID == uuid.Nil {
+		return nil, autherr.New(autherr.CodeValidationError, "user_id is required", nil)
+	}
 	a.s.mu.RLock()
 	defer a.s.mu.RUnlock()
 
@@ -1865,7 +1879,7 @@ func (a *auditLogStore) List(ctx context.Context, filter db.AuditLogFilter) ([]*
 
 	matched := make([]*db.AuditLog, 0, len(a.s.data.auditLogs))
 	for _, entry := range a.s.data.auditLogs {
-		if filter.UserID != uuid.Nil && entry.UserID != filter.UserID {
+		if entry.UserID != filter.UserID {
 			continue
 		}
 		if filter.EventType != "" && entry.EventType != filter.EventType {

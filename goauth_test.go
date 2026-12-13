@@ -863,6 +863,10 @@ func TestNewWithStore_CustomRateLimiters(t *testing.T) {
 	signupIP := &stubRateLimiter{allowResp: true}
 	resend := &stubRateLimiter{allowResp: true}
 	resendIP := &stubRateLimiter{allowResp: true}
+	profile := &stubRateLimiter{allowResp: true}
+	profileIP := &stubRateLimiter{allowResp: true}
+	del := &stubRateLimiter{allowResp: true}
+	delIP := &stubRateLimiter{allowResp: true}
 	oauthIP := &stubRateLimiter{allowResp: true}
 	totpLim := &stubRateLimiter{allowResp: true}
 
@@ -873,6 +877,10 @@ func TestNewWithStore_CustomRateLimiters(t *testing.T) {
 		WithIPRateLimiters(loginIP, resetIP, signupIP),
 		WithResendRateLimiters(resend),
 		WithResendIPRateLimiters(resendIP),
+		WithProfileRateLimiters(profile),
+		WithProfileIPRateLimiters(profileIP),
+		WithDeleteRateLimiters(del),
+		WithDeleteIPRateLimiters(delIP),
 		WithOAuthIPLimiter(oauthIP),
 		WithTOTPLimiter(totpLim),
 	)
@@ -889,6 +897,12 @@ func TestNewWithStore_CustomRateLimiters(t *testing.T) {
 	}
 	if a.resendLimiter != resend || a.resendIPLimiter != resendIP {
 		t.Fatal("resend limiters were not injected")
+	}
+	if a.profileLimiter != profile || a.profileIPLimiter != profileIP {
+		t.Fatal("profile limiters were not injected")
+	}
+	if a.deleteLimiter != del || a.deleteIPLimiter != delIP {
+		t.Fatal("delete limiters were not injected")
 	}
 	if a.oauthIPLimiter != oauthIP {
 		t.Fatal("oauth IP limiter was not injected")
@@ -916,6 +930,10 @@ func TestNewWithStore_TypedNilRateLimitersFallbackToDefault(t *testing.T) {
 		WithIPRateLimiters(typedNil, typedNil, typedNil),
 		WithResendRateLimiters(typedNil),
 		WithResendIPRateLimiters(typedNil),
+		WithProfileRateLimiters(typedNil),
+		WithProfileIPRateLimiters(typedNil),
+		WithDeleteRateLimiters(typedNil),
+		WithDeleteIPRateLimiters(typedNil),
 		WithOAuthIPLimiter(typedNil),
 		WithTOTPLimiter(typedNil),
 	)
@@ -930,8 +948,14 @@ func TestNewWithStore_TypedNilRateLimitersFallbackToDefault(t *testing.T) {
 	if a.resendLimiter == nil || a.resendIPLimiter == nil {
 		t.Fatal("expected default resend limiters when typed-nil options are passed")
 	}
-	if len(a.ownedLimiters) != 9 {
-		t.Fatalf("ownedLimiters = %d, want 9 default limiters", len(a.ownedLimiters))
+	if a.profileLimiter == nil || a.profileIPLimiter == nil {
+		t.Fatal("expected default profile limiters when typed-nil options are passed")
+	}
+	if a.deleteLimiter == nil || a.deleteIPLimiter == nil {
+		t.Fatal("expected default delete limiters when typed-nil options are passed")
+	}
+	if len(a.ownedLimiters) != 13 {
+		t.Fatalf("ownedLimiters = %d, want 13 default limiters", len(a.ownedLimiters))
 	}
 }
 

@@ -218,14 +218,35 @@ func (s *userStore) List(ctx context.Context, limit, offset int) ([]*db.User, er
 
 func (s *userStore) Delete(ctx context.Context, id uuid.UUID) error {
 	// One transaction so a failure cannot release the account's addresses while
-	// the account survives. The schema FK already cascades; the explicit delete
-	// keeps the invariant true for a store whose schema was built by AutoMigrate,
-	// which creates no foreign keys.
+	// the account survives. The schema FK already cascades; the explicit sweep
+	// keeps the invariant true for a store whose schema was built by
+	// AutoMigrate, which creates no foreign keys. audit_logs is retained on
+	// every adapter, so it is deliberately not swept.
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("id = ?", id).Delete(&User{}).Error; err != nil {
+		children := []any{
+			&Session{},
+			&VerificationToken{},
+			&PasswordResetToken{},
+			&OAuthAccount{},
+			&TOTPSecret{},
+			&TOTPUsedCode{},
+			&TwoFactorToken{},
+			&MagicLinkToken{},
+			&WebAuthnCredential{},
+			&WebAuthnChallenge{},
+		}
+		for _, child := range children {
+			err := tx.Where("user_id = ?", id).
+				Delete(child).Error
+			if err != nil {
+				return err
+			}
+		}
+		if err := tx.Where("owner_user_id = ?", id).
+			Delete(&ClaimedEmail{}).Error; err != nil {
 			return err
 		}
-		return tx.Where("owner_user_id = ?", id).Delete(&ClaimedEmail{}).Error
+		return tx.Where("id = ?", id).Delete(&User{}).Error
 	})
 }
 
@@ -1098,7 +1119,7 @@ type auditLogStore struct{ db *gorm.DB }
 
 func (s *auditLogStore) Create(ctx context.Context, entry *db.AuditLog) error {
 	if entry == nil {
-		return nil
+		return autherr.New(autherr.CodeValidationError, "audit log entry is required", nil)
 	}
 	if entry.ID == uuid.Nil {
 		entry.ID = uuid.New()
@@ -1114,16 +1135,17 @@ func (s *auditLogStore) Create(ctx context.Context, entry *db.AuditLog) error {
 }
 
 func (s *auditLogStore) List(ctx context.Context, filter db.AuditLogFilter) ([]*db.AuditLog, error) {
+	if filter.UserID == uuid.Nil {
+		return nil, autherr.New(autherr.CodeValidationError, "user_id is required", nil)
+	}
 	limit := db.ClampPaginationLimit(filter.Limit)
 	offset := filter.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
-	q := s.db.WithContext(ctx).Model(&AuditLog{})
-	if filter.UserID != uuid.Nil {
-		q = q.Where("user_id = ?", filter.UserID)
-	}
+	q := s.db.WithContext(ctx).Model(&AuditLog{}).
+		Where("user_id = ?", filter.UserID)
 	if filter.EventType != "" {
 		q = q.Where("event_type = ?", filter.EventType)
 	}

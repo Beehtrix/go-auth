@@ -65,6 +65,10 @@ type Handler struct {
 	resetIPLimiter     ratelimit.RateLimiter
 	resendLimiter      ratelimit.RateLimiter
 	resendIPLimiter    ratelimit.RateLimiter
+	profileLimiter     ratelimit.RateLimiter
+	profileIPLimiter   ratelimit.RateLimiter
+	deleteLimiter      ratelimit.RateLimiter
+	deleteIPLimiter    ratelimit.RateLimiter
 	oauthIPLimiter     ratelimit.RateLimiter
 	totpSvc            totp.Service
 	userSvc            user.Service
@@ -220,6 +224,38 @@ func WithResendIPLimiters(resendIP ratelimit.RateLimiter) Option {
 	}
 }
 
+// WithProfileLimiters attaches a dedicated user-tier rate limiter for the
+// profile-update routes.
+func WithProfileLimiters(profile ratelimit.RateLimiter) Option {
+	return func(h *Handler) {
+		h.profileLimiter = profile
+	}
+}
+
+// WithProfileIPLimiters attaches a dedicated IP-tier rate limiter for the
+// profile-update routes.
+func WithProfileIPLimiters(profileIP ratelimit.RateLimiter) Option {
+	return func(h *Handler) {
+		h.profileIPLimiter = profileIP
+	}
+}
+
+// WithDeleteLimiters attaches a dedicated user-tier rate limiter for the
+// account-deletion route.
+func WithDeleteLimiters(del ratelimit.RateLimiter) Option {
+	return func(h *Handler) {
+		h.deleteLimiter = del
+	}
+}
+
+// WithDeleteIPLimiters attaches a dedicated IP-tier rate limiter for the
+// account-deletion route.
+func WithDeleteIPLimiters(delIP ratelimit.RateLimiter) Option {
+	return func(h *Handler) {
+		h.deleteIPLimiter = delIP
+	}
+}
+
 // WithTOTPService attaches a TOTP two-factor authentication service to the Handler.
 func WithTOTPService(svc totp.Service) Option {
 	return func(h *Handler) {
@@ -280,6 +316,10 @@ func New(cfg config.Config, authSvc auth.Service, opts ...Option) *Handler {
 		&h.resetIPLimiter,
 		&h.resendLimiter,
 		&h.resendIPLimiter,
+		&h.profileLimiter,
+		&h.profileIPLimiter,
+		&h.deleteLimiter,
+		&h.deleteIPLimiter,
 		&h.oauthIPLimiter,
 		&h.totpLimiter,
 		&h.magicLinkLimiter,
@@ -290,7 +330,10 @@ func New(cfg config.Config, authSvc auth.Service, opts ...Option) *Handler {
 		}
 	}
 	if h.ipResolver == nil && len(h.cfg.TrustedProxies) > 0 {
-		ipResolver, err := ratelimit.NewIPResolver(h.cfg.TrustedProxies)
+		ipResolver, err := ratelimit.NewIPResolverWithHeader(
+			h.cfg.TrustedProxies,
+			ratelimit.ProxyHeader(h.cfg.TrustedProxyHeader),
+		)
 		if err != nil {
 			slog.Warn("invalid trusted proxies; falling back to socket peer", "error", err)
 			ipResolver = &ratelimit.IPResolver{}
@@ -488,7 +531,13 @@ func (h *Handler) registerRoutes() {
 		h.mux.Handle("POST /sessions/rotate", sessionWrap(h.sessHandler.RotateSession))
 
 		if h.userSvc != nil {
-			uh := NewUserHandler(h.userSvc, &h.cfg)
+			uh := NewUserHandler(h.userSvc, h.ipResolver,
+				WithUserConfig(&h.cfg),
+				WithUserProfileLimiters(h.profileLimiter),
+				WithUserProfileIPLimiters(h.profileIPLimiter),
+				WithUserDeleteLimiters(h.deleteLimiter),
+				WithUserDeleteIPLimiters(h.deleteIPLimiter),
+			)
 			h.mux.Handle("GET /auth/user", sessionWrap(uh.GetProfile))
 			h.mux.Handle("PATCH /auth/user", sessionWrap(uh.UpdateProfile))
 			h.mux.Handle("DELETE /auth/user", sessionWrap(uh.DeleteAccount))
@@ -497,7 +546,7 @@ func (h *Handler) registerRoutes() {
 			h.mux.Handle("DELETE /api/auth/user", sessionWrap(uh.DeleteAccount))
 		}
 		if h.auditSvc != nil {
-			ah := NewAuditHandler(h.auditSvc, &h.cfg)
+			ah := NewAuditHandler(h.auditSvc)
 			h.mux.Handle("GET /auth/audit-logs", sessionWrap(ah.ListAuditLogs))
 			h.mux.Handle("GET /api/auth/audit-logs", sessionWrap(ah.ListAuditLogs))
 		}
