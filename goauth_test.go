@@ -912,6 +912,8 @@ func TestNewWithStore_CustomRateLimiters(t *testing.T) {
 	sessIPLimiter := &stubRateLimiter{allowResp: true}
 	oauthIP := &stubRateLimiter{allowResp: true}
 	totpLim := &stubRateLimiter{allowResp: true}
+	passkeyLim := &stubRateLimiter{allowResp: true}
+	passkeyIPLimiter := &stubRateLimiter{allowResp: true}
 
 	a, err := NewWithStore(
 		store,
@@ -928,6 +930,8 @@ func TestNewWithStore_CustomRateLimiters(t *testing.T) {
 		WithSessionIPRateLimiters(sessIPLimiter),
 		WithOAuthIPLimiter(oauthIP),
 		WithTOTPLimiter(totpLim),
+		WithPasskeyRegisterRateLimiters(passkeyLim),
+		WithPasskeyRegisterIPRateLimiters(passkeyIPLimiter),
 	)
 	if err != nil {
 		t.Fatalf("NewWithStore: %v", err)
@@ -958,6 +962,10 @@ func TestNewWithStore_CustomRateLimiters(t *testing.T) {
 	if a.totpLimiter != totpLim {
 		t.Fatal("TOTP limiter was not injected")
 	}
+	if a.passkeyRegisterLimiter != passkeyLim ||
+		a.passkeyRegisterIPLimiter != passkeyIPLimiter {
+		t.Fatal("passkey register limiters were not injected")
+	}
 	if len(a.ownedLimiters) != 0 {
 		t.Fatalf("ownedLimiters = %d, want 0 when all limiters are injected", len(a.ownedLimiters))
 	}
@@ -986,6 +994,8 @@ func TestNewWithStore_TypedNilRateLimitersFallbackToDefault(t *testing.T) {
 		WithSessionIPRateLimiters(typedNil),
 		WithOAuthIPLimiter(typedNil),
 		WithTOTPLimiter(typedNil),
+		WithPasskeyRegisterRateLimiters(typedNil),
+		WithPasskeyRegisterIPRateLimiters(typedNil),
 	)
 	if err != nil {
 		t.Fatalf("NewWithStore: %v", err)
@@ -1007,8 +1017,14 @@ func TestNewWithStore_TypedNilRateLimitersFallbackToDefault(t *testing.T) {
 	if a.sessionLimiter == nil || a.sessionIPLimiter == nil {
 		t.Fatal("expected default session limiters when typed-nil options are passed")
 	}
-	if len(a.ownedLimiters) != 15 {
-		t.Fatalf("ownedLimiters = %d, want 15 default limiters", len(a.ownedLimiters))
+	if a.passkeyRegisterLimiter == nil || a.passkeyRegisterIPLimiter == nil {
+		t.Fatal("expected default passkey register limiters when typed-nil options are passed")
+	}
+	if a.passkeyRegisterLimiter == a.passkeyRegisterIPLimiter {
+		t.Fatal("expected distinct default passkey register limiters")
+	}
+	if len(a.ownedLimiters) != 17 {
+		t.Fatalf("ownedLimiters = %d, want 17 default limiters", len(a.ownedLimiters))
 	}
 }
 
