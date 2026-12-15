@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,6 +23,7 @@ type mockTotpService struct {
 	confirmFn    func(ctx context.Context, userID uuid.UUID, code string) ([]string, error)
 	disableFn    func(ctx context.Context, userID uuid.UUID, password, code string) error
 	enrollFn     func(ctx context.Context, userID uuid.UUID) (*totp.EnrollmentResponse, error)
+	statusFn     func(ctx context.Context, userID uuid.UUID) (bool, error)
 	retryAfterFn func(userID uuid.UUID) time.Duration
 }
 
@@ -79,7 +81,10 @@ func (m *mockTotpService) DisableTOTP(ctx context.Context, userID uuid.UUID, pas
 	return nil
 }
 
-func (m *mockTotpService) Status(context.Context, uuid.UUID) (bool, error) {
+func (m *mockTotpService) Status(ctx context.Context, userID uuid.UUID) (bool, error) {
+	if m.statusFn != nil {
+		return m.statusFn(ctx, userID)
+	}
 	return false, nil
 }
 
@@ -411,5 +416,55 @@ func TestHandleTotp_CacheControlHeaders(t *testing.T) {
 	}
 	if pragma := recConfirm.Header().Get("Pragma"); pragma != "no-cache" {
 		t.Errorf("confirm Pragma expected 'no-cache', got %q", pragma)
+	}
+}
+
+func TestHandleTOTPStatus_CacheControlNoStore(t *testing.T) {
+	t.Parallel()
+	userID := uuid.New()
+	authCtx := context.WithValue(context.Background(), contextKeyUserID, userID)
+	cases := []struct {
+		name     string
+		handler  *Handler
+		ctx      context.Context
+		wantCode int
+	}{
+		{"success", &Handler{totpSvc: &mockTotpService{
+			statusFn: func(context.Context, uuid.UUID) (bool, error) { return true, nil },
+		}}, authCtx, http.StatusOK},
+		{"unauthenticated", &Handler{totpSvc: &mockTotpService{}},
+			context.Background(), http.StatusUnauthorized},
+		{"nil service", &Handler{}, authCtx, http.StatusInternalServerError},
+		{"service error", &Handler{totpSvc: &mockTotpService{
+			statusFn: func(context.Context, uuid.UUID) (bool, error) {
+				return false, errors.New("boom")
+			},
+		}}, authCtx, http.StatusInternalServerError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(http.MethodGet, "/auth/totp/status", nil).
+				WithContext(tc.ctx)
+			rec := httptest.NewRecorder()
+			tc.handler.HandleTOTPStatus(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d (%s)", rec.Code, tc.wantCode, rec.Body.String())
+			}
+			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+				t.Fatalf("Cache-Control = %q, want %q", got, "no-store")
+			}
+			if tc.name == "success" {
+				var body struct {
+					Enabled bool `json:"enabled"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+					t.Fatalf("unmarshal status: %v", err)
+				}
+				if !body.Enabled {
+					t.Fatal("enabled = false, want true")
+				}
+			}
+		})
 	}
 }
