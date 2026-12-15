@@ -1,20 +1,28 @@
 package handler
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/kaiizer777/go-auth/auth"
 	"github.com/kaiizer777/go-auth/autherr"
 	"github.com/kaiizer777/go-auth/config"
 	"github.com/kaiizer777/go-auth/db"
@@ -863,6 +871,548 @@ func TestRecovery_RePanicsOnWrappedErrAbortHandler(t *testing.T) {
 	}
 	if strings.Contains(logBuf.String(), "panic recovered in http handler") {
 		t.Errorf("expected no recovery log for wrapped http.ErrAbortHandler, got: %s", logBuf.String())
+	}
+}
+
+func TestNormalizeRequestTimeout(t *testing.T) {
+	tests := []struct {
+		name string
+		in   time.Duration
+		want time.Duration
+	}{
+		{name: "zero uses default", in: 0, want: config.DefaultRequestTimeout},
+		{name: "negative uses default", in: -time.Second, want: config.DefaultRequestTimeout},
+		{name: "sub-minimum unchanged", in: 500 * time.Millisecond, want: 500 * time.Millisecond},
+		{name: "minimum unchanged", in: config.MinRequestTimeout, want: config.MinRequestTimeout},
+		{name: "in-range unchanged", in: 30 * time.Second, want: 30 * time.Second},
+		{name: "maximum unchanged", in: config.MaxRequestTimeout, want: config.MaxRequestTimeout},
+		{name: "over-maximum clamps", in: 61 * time.Second, want: config.MaxRequestTimeout},
+		{name: "huge clamps", in: 24 * time.Hour, want: config.MaxRequestTimeout},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := normalizeRequestTimeout(tt.in); got != tt.want {
+				t.Fatalf("normalizeRequestTimeout(%v) = %v; want %v", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+// timeoutRelease gates a timeout-test worker on a test-owned channel,
+// independent of ctx cancellation, so the worker cannot race
+// http.TimeoutHandler's select. Release is idempotent and also
+// fires on test cleanup so a failed assertion strands nothing.
+func timeoutRelease(t *testing.T) (chan struct{}, func()) {
+	t.Helper()
+	release := make(chan struct{})
+	var once sync.Once
+	releaseFn := func() {
+		once.Do(func() { close(release) })
+	}
+	t.Cleanup(releaseFn)
+	return release, releaseFn
+}
+
+func TestRequestTimeout_ExpiresBlockingHandler(t *testing.T) {
+	release, releaseFn := timeoutRelease(t)
+	exited := make(chan struct{})
+	hasDeadline := make(chan bool, 1)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(exited)
+		_, ok := r.Context().Deadline()
+		hasDeadline <- ok
+		<-release
+	})
+	mw := RequestTimeout(50 * time.Millisecond)(handler)
+
+	req := httptest.NewRequest(http.MethodGet, "/slow", nil)
+	rec := httptest.NewRecorder()
+	mw.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code = %d; want 503", rec.Code)
+	}
+	wantBody := `{"code":"INTERNAL_ERROR","message":"request timed out"}`
+	if rec.Body.String() != wantBody {
+		t.Fatalf("body = %q; want %q", rec.Body.String(), wantBody)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q; want application/json", got)
+	}
+	if !<-hasDeadline {
+		t.Fatal("request context has no deadline")
+	}
+	releaseFn()
+	select {
+	case <-exited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocking handler did not exit after timeout")
+	}
+}
+
+func TestRequestTimeout_FastHandlerPassthrough(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Test", "yes")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("ok"))
+	})
+	mw := RequestTimeout(5 * time.Second)(handler)
+
+	req := httptest.NewRequest(http.MethodGet, "/fast", nil)
+	rec := httptest.NewRecorder()
+	mw.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("code = %d; want 201", rec.Code)
+	}
+	if got := rec.Header().Get("X-Test"); got != "yes" {
+		t.Fatalf("X-Test = %q; want yes", got)
+	}
+	if rec.Body.String() != "ok" {
+		t.Fatalf("body = %q; want ok", rec.Body.String())
+	}
+}
+
+func TestRequestTimeout_PreservesExplicitContentType(t *testing.T) {
+	tests := []struct {
+		name       string
+		status     int
+		contentTyp string
+		body       string
+	}{
+		{
+			name:       "explicit html 200",
+			status:     http.StatusOK,
+			contentTyp: "text/html; charset=utf-8",
+			body:       "<p>ok</p>",
+		},
+		{
+			name:       "explicit javascript 201",
+			status:     http.StatusCreated,
+			contentTyp: "text/javascript; charset=utf-8",
+			body:       "ok()",
+		},
+		{
+			name:       "explicit type on inner 503 kept",
+			status:     http.StatusServiceUnavailable,
+			contentTyp: "text/plain; charset=utf-8",
+			body:       "busy",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := http.HandlerFunc(
+				func(w http.ResponseWriter, r *http.Request) {
+					if tt.contentTyp != "" {
+						w.Header().Set(
+							"Content-Type", tt.contentTyp)
+					}
+					w.WriteHeader(tt.status)
+					_, _ = w.Write([]byte(tt.body))
+				})
+			mw := RequestTimeout(5 * time.Second)(handler)
+
+			req := httptest.NewRequest(
+				http.MethodGet, "/fast", nil)
+			rec := httptest.NewRecorder()
+			mw.ServeHTTP(rec, req)
+
+			if rec.Code != tt.status {
+				t.Fatalf("code = %d; want %d",
+					rec.Code, tt.status)
+			}
+			wantCT := tt.contentTyp
+			if got := rec.Result().Header.Get(
+				"Content-Type"); got != wantCT {
+				t.Fatalf("Content-Type = %q; want %q",
+					got, wantCT)
+			}
+			if rec.Body.String() != tt.body {
+				t.Fatalf("body = %q; want %q",
+					rec.Body.String(), tt.body)
+			}
+		})
+	}
+}
+
+// A recorder cannot exhibit server sniffing (it only sniffs when
+// Write precedes WriteHeader), so the type-less case runs over a
+// real connection: http.Server sniffs "ok" as text/plain only if
+// the wrapper left Content-Type unset for a non-503 status.
+func TestRequestTimeout_TypeLess201KeepsSniffedType(t *testing.T) {
+	handler := http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte("ok"))
+		})
+	srv := httptest.NewServer(
+		RequestTimeout(5 * time.Second)(handler))
+	defer srv.Close()
+
+	resp, err := srv.Client().Get(srv.URL)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("code = %d; want 201", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Type"); got !=
+		"text/plain; charset=utf-8" {
+		t.Fatalf("Content-Type = %q; want sniffed text/plain", got)
+	}
+}
+
+// Real-connection test through SecurityHeaders -> RequestTimeout:
+// a stalled partial body must not retain the worker or delay the
+// 503 past the configured deadline. The handler mirrors the shared
+// decoder shape (MaxBytesReader + Decode, handler/auth.go).
+func TestRequestTimeout_StalledBodyTimesOut(t *testing.T) {
+	cfg := config.DefaultConfig()
+	logger := slog.New(
+		slog.NewTextHandler(&bytes.Buffer{}, nil))
+	exited := make(chan struct{})
+	decodeHandler := http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			defer close(exited)
+			var v map[string]any
+			dec := json.NewDecoder(http.MaxBytesReader(
+				w, r.Body, 1<<20))
+			if err := dec.Decode(&v); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		})
+	chain := SecurityHeaders(&cfg)(
+		RequestTimeout(250 * time.Millisecond)(
+			Recovery(logger)(decodeHandler)))
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	conn, err := net.Dial(
+		"tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	start := time.Now()
+	_, err = io.WriteString(conn,
+		"POST /auth/signup HTTP/1.1\r\n"+
+			"Host: example.com\r\n"+
+			"Content-Type: application/json\r\n"+
+			"Content-Length: 1024\r\n\r\n"+
+			`{"email":"a@example.com"`)
+	if err != nil {
+		t.Fatalf("write partial body: %v", err)
+	}
+	if err := conn.SetReadDeadline(
+		time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	resp, err := http.ReadResponse(
+		bufio.NewReader(conn),
+		&http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	elapsed := time.Since(start)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("code = %d; want 503; body %s",
+			resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("Content-Type"); got !=
+		"application/json" {
+		t.Fatalf("Content-Type = %q; want application/json", got)
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got !=
+		"nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q; want nosniff", got)
+	}
+	// At simultaneous read/ctx deadlines stdlib may take either
+	// 503 branch (envelope on DeadlineExceeded, empty on parent
+	// cancel); the contract here is 503 + JSON CT, promptly.
+	wantBody := `{"code":"INTERNAL_ERROR","message":"request timed out"}`
+	if string(body) != "" && string(body) != wantBody {
+		t.Fatalf("body = %q; want empty or %q", body, wantBody)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("503 arrived after %v; want within bounded "+
+			"window of the 250ms deadline", elapsed)
+	}
+	select {
+	case <-exited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker blocked on stalled body past deadline")
+	}
+}
+
+// Fast complete-body requests through the full Handler chain must
+// keep working after the read-deadline change, including reuse of
+// the same keep-alive connection.
+func TestHandlerChain_FastCompleteBodyKeepAliveReuse(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.RequestTimeout = 2 * time.Second
+	h := New(cfg, &mockAuthService{})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	client := srv.Client()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookie jar: %v", err)
+	}
+	client.Jar = jar
+	csrfResp, err := client.Get(srv.URL + "/auth/csrf")
+	if err != nil {
+		t.Fatalf("get csrf: %v", err)
+	}
+	csrfBody, err := io.ReadAll(csrfResp.Body)
+	_ = csrfResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read csrf body: %v", err)
+	}
+	var csrfParsed struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal(csrfBody, &csrfParsed); err != nil {
+		t.Fatalf("decode csrf: %v", err)
+	}
+	if csrfParsed.CSRFToken == "" {
+		t.Fatalf("empty csrf token in %s", csrfBody)
+	}
+
+	doSignup := func(email string, reused *atomic.Bool) {
+		t.Helper()
+		payload := fmt.Sprintf(
+			`{"email":%q,"password":"validpassword123"}`,
+			email)
+		req, err := http.NewRequest(http.MethodPost,
+			srv.URL+"/auth/signup", strings.NewReader(payload))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(cfg.CSRFHeaderName, csrfParsed.CSRFToken)
+		if reused != nil {
+			trace := &httptrace.ClientTrace{
+				GotConn: func(
+					info httptrace.GotConnInfo) {
+					reused.Store(info.Reused)
+				},
+			}
+			req = req.WithContext(httptrace.
+				WithClientTrace(req.Context(), trace))
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("post signup: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("code = %d; want 200; body %s",
+				resp.StatusCode, body)
+		}
+	}
+
+	doSignup("first@example.com", nil)
+	var reused atomic.Bool
+	doSignup("second@example.com", &reused)
+	if !reused.Load() {
+		t.Fatal("second request did not reuse keep-alive conn")
+	}
+}
+
+func TestRequestTimeoutRecovery_PreCommitPanic(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+	mw := RequestTimeout(5 * time.Second)(Recovery(logger)(
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			panic("boom")
+		})))
+
+	req := httptest.NewRequest(http.MethodGet, "/panic", nil)
+	rec := httptest.NewRecorder()
+	mw.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("code = %d; want 500", rec.Code)
+	}
+	var resp autherr.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if resp.Code != autherr.CodeInternalError || resp.Message != "internal server error" {
+		t.Fatalf("body = %+v; want INTERNAL_ERROR internal server error", resp)
+	}
+}
+
+// TestRequestTimeoutRecovery_CommittedPanic pins the probe result: a
+// committed-response panic re-panics ErrAbortHandler in Recovery, and
+// http.TimeoutHandler forwards it to the calling goroutine. Under a real
+// http.Server that goroutine's ErrAbortHandler handling aborts the
+// connection; a direct ServeHTTP caller observes the panic.
+func TestRequestTimeoutRecovery_CommittedPanic(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+	mw := RequestTimeout(5 * time.Second)(Recovery(logger)(
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			panic("panic after commit")
+		})))
+
+	req := httptest.NewRequest(http.MethodGet, "/committed", nil)
+	rec := httptest.NewRecorder()
+	var panickedVal any
+	func() {
+		defer func() { panickedVal = recover() }()
+		mw.ServeHTTP(rec, req)
+	}()
+	if err, ok := panickedVal.(error); !ok || !errors.Is(err, http.ErrAbortHandler) {
+		t.Fatalf("panic = %v; want ErrAbortHandler", panickedVal)
+	}
+}
+
+func TestRequestTimeout_TimeoutThenPanic(t *testing.T) {
+	release, releaseFn := timeoutRelease(t)
+	exited := make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(exited)
+		<-release
+		panic("panic after timeout")
+	})
+	mw := RequestTimeout(50 * time.Millisecond)(handler)
+
+	req := httptest.NewRequest(http.MethodGet, "/slow-panic", nil)
+	rec := httptest.NewRecorder()
+	mw.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code = %d; want 503", rec.Code)
+	}
+	releaseFn()
+	select {
+	case <-exited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocking handler did not exit after timeout")
+	}
+}
+
+func TestHandlerChain_UnknownPath404WithSecurityHeaders(t *testing.T) {
+	h := New(config.DefaultConfig(), &mockAuthService{})
+	if h.logger == nil {
+		t.Fatal("logger = nil; want slog.Default() resolved in New")
+	}
+	rec := executeRequest(t, h, http.MethodGet, "/no-such-path", nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("code = %d; want 404", rec.Code)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q; want nosniff", got)
+	}
+	var resp autherr.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if resp.Code == "" {
+		t.Fatalf("404 body = %+v; want error envelope code", resp)
+	}
+}
+
+func TestHandlerChain_LoggerResolution(t *testing.T) {
+	custom := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+	h := New(config.DefaultConfig(), &mockAuthService{}, WithLogger(custom))
+	if h.logger != custom {
+		t.Fatal("logger = custom not retained")
+	}
+	h = New(config.DefaultConfig(), &mockAuthService{}, WithLogger(nil))
+	if h.logger != slog.Default() {
+		t.Fatal("WithLogger(nil) did not resolve to slog.Default()")
+	}
+}
+
+func TestHandlerChain_PanickingSignupRecovers500(t *testing.T) {
+	const secret = "signup-panic-secret-token"
+	mockSvc := &mockAuthService{
+		signupFn: func(ctx context.Context, req auth.SignupRequest) (*db.UserView, error) {
+			panic(secret)
+		},
+	}
+	h := New(config.DefaultConfig(), mockSvc)
+	rec := executeRequest(t, h, http.MethodPost, "/auth/signup",
+		auth.SignupRequest{
+			Email:    "panic@example.com",
+			Password: "validpassword123",
+		})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("code = %d; want 500", rec.Code)
+	}
+	var resp autherr.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if resp.Code != autherr.CodeInternalError ||
+		resp.Message != "internal server error" {
+		t.Fatalf("body = %+v; want INTERNAL_ERROR internal server error", resp)
+	}
+	if strings.Contains(rec.Body.String(), secret) {
+		t.Fatalf("panic value leaked into body: %s", rec.Body.String())
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q; want nosniff", got)
+	}
+}
+
+func TestHandlerChain_Timeout503WithSecurityHeaders(t *testing.T) {
+	release, releaseFn := timeoutRelease(t)
+	cfg := config.DefaultConfig()
+	cfg.RequestTimeout = 50 * time.Millisecond
+	exited := make(chan struct{})
+	mockSvc := &mockAuthService{
+		signupFn: func(ctx context.Context, req auth.SignupRequest) (*db.UserView, error) {
+			defer close(exited)
+			<-release
+			return nil, ctx.Err()
+		},
+	}
+	h := New(cfg, mockSvc)
+	rec := executeRequest(t, h, http.MethodPost, "/auth/signup",
+		auth.SignupRequest{
+			Email:    "slow@example.com",
+			Password: "validpassword123",
+		})
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code = %d; want 503", rec.Code)
+	}
+	wantBody := `{"code":"INTERNAL_ERROR","message":"request timed out"}`
+	if rec.Body.String() != wantBody {
+		t.Fatalf("body = %q; want %q", rec.Body.String(), wantBody)
+	}
+	wantHeaders := map[string]string{
+		"Content-Type":           "application/json",
+		"X-Content-Type-Options": "nosniff",
+		"X-Frame-Options":        cfg.SecurityHeaders.FrameOptions,
+		"Referrer-Policy":        cfg.SecurityHeaders.ReferrerPolicy,
+		"Content-Security-Policy": cfg.SecurityHeaders.
+			ContentSecurityPolicy,
+	}
+	for name, want := range wantHeaders {
+		if got := rec.Header().Get(name); got != want {
+			t.Fatalf("%s = %q; want %q", name, got, want)
+		}
+	}
+	releaseFn()
+	select {
+	case <-exited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocking signup did not exit after timeout")
 	}
 }
 
