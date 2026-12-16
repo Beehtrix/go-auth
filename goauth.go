@@ -18,6 +18,7 @@ import (
 	"github.com/kaiizer777/go-auth/auth"
 	"github.com/kaiizer777/go-auth/autherr"
 	"github.com/kaiizer777/go-auth/config"
+	"github.com/kaiizer777/go-auth/crypto"
 	"github.com/kaiizer777/go-auth/csrf"
 	"github.com/kaiizer777/go-auth/db"
 	"github.com/kaiizer777/go-auth/email"
@@ -425,6 +426,17 @@ func NewWithStore(store db.Store, cfg config.Config, opts ...Option) (*Auth, err
 	if err := cfg.ValidateForExternalStore(); err != nil {
 		return nil, autherr.Wrap(err, autherr.CodeInvalidConfig, "goauth: invalid configuration")
 	}
+
+	// Backup-code hashing must use the deployment's Argon2 parameters, not the
+	// package defaults, so a slow host can finish a TOTP confirm or backup-code
+	// verification inside the request timeout.
+	totp.SetBackupHashParams(crypto.HashParams{
+		Memory:      cfg.Argon2.Memory,
+		Time:        cfg.Argon2.Time,
+		Parallelism: cfg.Argon2.Parallelism,
+		SaltLength:  cfg.Argon2.SaltLength,
+		KeyLength:   cfg.Argon2.KeyLength,
+	})
 	if hasCustomOAuth && cfg.OAuth.StateSecret == "" {
 		return nil, autherr.Wrap(autherr.ErrOAuthStateSecretRequired, autherr.CodeInvalidConfig, "goauth: invalid configuration")
 	}

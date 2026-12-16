@@ -57,6 +57,20 @@ func getBackupHashParams() crypto.HashParams {
 	return backupHashParams
 }
 
+// SetBackupHashParams sets the Argon2id parameters used to derive backup-code
+// hashes and the dummy hash. Call it once at startup with the deployment's
+// configured Argon2 parameters. It also clears the cached dummy hash so the
+// next verification derives it with the new parameters.
+func SetBackupHashParams(params crypto.HashParams) {
+	backupHashParamsMu.Lock()
+	backupHashParams = params
+	backupHashParamsMu.Unlock()
+
+	dummyBackupHashMu.Lock()
+	dummyBackupHash = ""
+	dummyBackupHashMu.Unlock()
+}
+
 // HashBackupCodes hashes each plaintext backup code using Argon2id and marshals the resulting PHC string slice to JSON.
 func HashBackupCodes(codes []string) ([]byte, error) {
 	hashes := make([]string, len(codes))

@@ -23,6 +23,7 @@ import (
 	"github.com/kaiizer777/go-auth/crypto"
 	"github.com/kaiizer777/go-auth/db"
 	gormstore "github.com/kaiizer777/go-auth/db/gorm"
+	"github.com/kaiizer777/go-auth/totp"
 )
 
 const testEncryptionKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -690,5 +691,35 @@ func TestRootFacade_TotpWiring(t *testing.T) {
 
 	if app.TOTPService() == nil {
 		t.Fatal("expected app.TOTPService() to return non-nil service")
+	}
+}
+
+func TestBackupCodeHashingUsesConfiguredArgon2Params(t *testing.T) {
+	custom := config.Argon2Config{
+		Memory:      32768,
+		Time:        2,
+		Parallelism: 2,
+		SaltLength:  16,
+		KeyLength:   32,
+	}
+	_, _, _ = setupTotpTestApp(t, func(c *config.Config) {
+		c.Argon2 = custom
+	})
+
+	hashesJSON, err := totp.HashBackupCodes([]string{"ABCD1234"})
+	if err != nil {
+		t.Fatalf("HashBackupCodes failed: %v", err)
+	}
+	var hashes []string
+	if err := json.Unmarshal(hashesJSON, &hashes); err != nil {
+		t.Fatalf("unmarshal hashes: %v", err)
+	}
+	if len(hashes) != 1 {
+		t.Fatalf("got %d hashes, want 1", len(hashes))
+	}
+	wantParams := fmt.Sprintf("m=%d,t=%d,p=%d", custom.Memory, custom.Time, custom.Parallelism)
+	parts := strings.Split(hashes[0], "$")
+	if len(parts) != 6 || parts[3] != wantParams {
+		t.Fatalf("backup code hash params = %q, want %q (hash %q)", parts[3:min(len(parts), 4)], wantParams, hashes[0])
 	}
 }
