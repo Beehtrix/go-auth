@@ -427,16 +427,6 @@ func NewWithStore(store db.Store, cfg config.Config, opts ...Option) (*Auth, err
 		return nil, autherr.Wrap(err, autherr.CodeInvalidConfig, "goauth: invalid configuration")
 	}
 
-	// Backup-code hashing must use the deployment's Argon2 parameters, not the
-	// package defaults, so a slow host can finish a TOTP confirm or backup-code
-	// verification inside the request timeout.
-	totp.SetBackupHashParams(crypto.HashParams{
-		Memory:      cfg.Argon2.Memory,
-		Time:        cfg.Argon2.Time,
-		Parallelism: cfg.Argon2.Parallelism,
-		SaltLength:  cfg.Argon2.SaltLength,
-		KeyLength:   cfg.Argon2.KeyLength,
-	})
 	if hasCustomOAuth && cfg.OAuth.StateSecret == "" {
 		return nil, autherr.Wrap(autherr.ErrOAuthStateSecretRequired, autherr.CodeInvalidConfig, "goauth: invalid configuration")
 	}
@@ -621,7 +611,13 @@ func NewWithStore(store db.Store, cfg config.Config, opts ...Option) (*Auth, err
 			maxAttempts = 5
 		}
 		totpLimiter = resolveLimiter(o.totpLimiter, window, maxAttempts, cleanupTick, limiterDone, &ownedLimiters)
-		totpSvc, err = totp.NewServiceWithStore(store, cfg.TOTP, totpLimiter, slog.Default())
+		totpSvc, err = totp.NewServiceWithStore(store, cfg.TOTP, crypto.HashParams{
+			Memory:      cfg.Argon2.Memory,
+			Time:        cfg.Argon2.Time,
+			Parallelism: cfg.Argon2.Parallelism,
+			SaltLength:  cfg.Argon2.SaltLength,
+			KeyLength:   cfg.Argon2.KeyLength,
+		}, totpLimiter, slog.Default())
 		if err != nil {
 			close(limiterDone)
 			return nil, err
